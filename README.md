@@ -16,6 +16,8 @@ a monitor panel without losing your scroll position; get alerted when
 containers restart or go unhealthy; and add or remove services from the
 live stream without restarting.
 
+![docker-orb viewer](docs/screenshot-viewer.png)
+
 ## Features
 
 - **Multi-container live tail** — stream logs from any number of
@@ -50,16 +52,24 @@ Requires Python 3.10+, and `docker` with the Compose v2 plugin on your
 Docker SDK involved.
 
 ```bash
-git clone https://github.com/adlidev/docker-orb.git
-cd docker-orb
-pip install -e .
-# or, with uv:
-uv pip install -e .
+# Recommended — pipx keeps CLI tools in isolated environments
+pipx install docker-orb
+
+# Or with plain pip
+pip install docker-orb
 ```
 
 This installs two commands: `docker-orb` and `docker-orb-inject` (a small
 test utility for injecting fake log lines into a running container — see
 the [User Guide](docs/USER_GUIDE.md#docker-orb-inject)).
+
+**For development / contributing:**
+
+```bash
+git clone https://github.com/adlidev/docker-orb.git
+cd docker-orb
+pip install -e . --group dev
+```
 
 ## Quick start
 
