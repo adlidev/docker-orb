@@ -74,6 +74,30 @@ them depended on anything Kubernetes-specific), just wired up with
 works fine, of course, to point docker-orb at any other real
 `docker-compose.yml` project you have running.
 
+## Release process
+
+`.github/workflows/publish.yml` tests on 3.10/3.11/3.12 on every push/PR to
+`main`, and builds + publishes to PyPI whenever a GitHub Release is
+published, via PyPI Trusted Publishing (OIDC) — no stored token.
+
+**⚠ TODO, still pending:** register this workflow as a trusted publisher on
+PyPI before the first automated publish will work — pypi.org → docker-orb
+project → Manage → Publishing → "Add a new publisher":
+- Owner: `adlidev`
+- Repository name: `docker-orb`
+- Workflow filename: `publish.yml`
+- Environment name: leave **blank** (no GitHub environment gate is
+  configured in the workflow — that step was intentionally skipped for
+  now; add `environment: pypi` back in publish.yml plus a matching
+  environment under repo Settings → Environments if a manual-approval gate
+  is wanted later).
+
+Until that's done, a release will run the build/check steps fine but fail
+on the actual `pypi-publish` upload step with an auth error.
+
+Going forward, a release is: bump `version` in `pyproject.toml` → commit →
+tag and publish a GitHub Release → the workflow does the rest.
+
 ## Architecture
 
 docker-orb is a **Textual TUI** app with two entry points:

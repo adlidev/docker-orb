@@ -4,8 +4,14 @@ name: Publish to PyPI
 # to PyPI when a GitHub Release is published (or manually via
 # workflow_dispatch, for re-running a failed publish without cutting a new
 # release). Publishing uses PyPI's Trusted Publishing (OIDC) — no API token
-# stored anywhere here; see the "Register the trusted publisher" note in
-# CLAUDE.md / this workflow's PR for the one-time PyPI-side setup.
+# stored anywhere here.
+#
+# ⚠ ONE-TIME SETUP STILL NEEDED (see CLAUDE.md "Release process"): register
+# this workflow as a trusted publisher on the PyPI project page
+# (pypi.org/manage/project/docker-orb/settings/publishing/) with owner
+# "adlidev", repo "docker-orb", workflow filename "publish.yml", and
+# Environment name left BLANK (no GitHub environment gate is configured
+# here). Publishing will fail with an auth error until that's done.
 
 on:
   push:
@@ -42,7 +48,6 @@ jobs:
     needs: test
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    environment: pypi
     permissions:
       id-token: write   # required for PyPI Trusted Publishing (OIDC)
     steps:
