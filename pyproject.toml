@@ -1,0 +1,76 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "docker-orb"
+version = "1.0.0"
+description = "Interactive terminal UI for streaming and filtering Docker Compose container logs across multiple services"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [
+    { name = "Adli Waziri", email = "boulderadli@gmail.com" }
+]
+keywords = ["docker", "docker-compose", "compose", "logs", "tui", "devops", "sre", "observability", "textual"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Logging",
+    "Topic :: System :: Monitoring",
+    "Topic :: System :: Systems Administration",
+    "Topic :: Utilities",
+]
+dependencies = [
+    "textual>=0.61.0",
+    "click>=8.1",
+    "pyyaml>=6.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/adlidev/docker-orb"
+Repository = "https://github.com/adlidev/docker-orb"
+Documentation = "https://github.com/adlidev/docker-orb/blob/main/docs/USER_GUIDE.md"
+Issues = "https://github.com/adlidev/docker-orb/issues"
+
+[project.scripts]
+docker-orb        = "docker_orb.cli:main"
+docker-orb-inject = "docker_orb.inject:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/docker_orb"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "pytest-bdd>=7.0",
+    "textual-dev>=0.61.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.hatch.envs.default]
+installer = "pip"
+dependencies = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "pytest-bdd>=7.0",
+    "textual-dev>=0.61.0",
+]
+
+[tool.hatch.envs.default.scripts]
+test = "pytest {args}"
+dev  = "textual run --dev src/docker_orb/__main__.py"

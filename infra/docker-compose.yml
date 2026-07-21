@@ -1,0 +1,87 @@
+name: logviewer-demo
+
+# Local test stack: 8 fake microservices that generate realistic,
+# interleaved log output in different formats (JSON, logfmt, bracketed
+# text, plain timestamped text). No real networking/DB behind any of it —
+# every service just prints log lines on a loop.
+#
+# Named "logviewer-demo" rather than after docker-orb itself, so container
+# names (docker compose prefixes them with the project name, e.g.
+# logviewer-demo-api-gateway-1) don't make it look like docker-orb always
+# prepends its own name to your containers — it doesn't; that's just this
+# demo stack's project name, same as any other docker-compose.yml.
+#
+# Ported from kube-orb's infra/ (same app.py files, unchanged — none of them
+# depend on Kubernetes-specific env vars or the hostname-as-pod-name trick).
+#
+# Quick start:
+#   cd infra
+#   docker compose up -d --build --scale api-gateway=2 --scale auth-service=2 \
+#     --scale notification-service=2 --scale user-service=2 --scale worker=2
+#   docker-orb -n logviewer-demo --all-containers --health
+#
+# Or just: make up   (from this directory)
+
+services:
+  api-gateway:
+    build: ./services/api-gateway
+    deploy:
+      replicas: 2
+    restart: unless-stopped
+
+  auth-service:
+    build: ./services/auth-service
+    deploy:
+      replicas: 2
+    restart: unless-stopped
+
+  user-service:
+    build: ./services/user-service
+    deploy:
+      replicas: 2
+    restart: unless-stopped
+
+  notification-service:
+    build: ./services/notification-service
+    deploy:
+      replicas: 2
+    restart: unless-stopped
+
+  worker:
+    build: ./services/worker
+    deploy:
+      replicas: 2
+    restart: unless-stopped
+
+  database:
+    build: ./services/database
+    deploy:
+      replicas: 1
+    restart: unless-stopped
+
+  cache:
+    build: ./services/cache
+    deploy:
+      replicas: 1
+    restart: unless-stopped
+
+  scheduler:
+    build: ./services/scheduler
+    deploy:
+      replicas: 1
+    restart: unless-stopped
+
+  # Stops the whole stack automatically after TIMEOUT_SECONDS (default 4h),
+  # so this demo doesn't end up quietly running forever. It only *stops*
+  # containers (they stay around, stopped) rather than removing them —
+  # `make up` starts them right back up; `make teardown` removes them
+  # entirely. Override the duration with e.g. `TIMEOUT_SECONDS=7200 make up`,
+  # or just delete this service if you want the stack to run indefinitely.
+  reaper:
+    image: docker:27-cli
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      TIMEOUT_SECONDS: ${TIMEOUT_SECONDS:-14400}
+    command: 'sh -c "echo Auto-shutdown armed, stopping this stack in $$TIMEOUT_SECONDS seconds && sleep $$TIMEOUT_SECONDS && echo Timeout reached, stopping logviewer-demo... && docker stop $(docker ps -q --filter label=com.docker.compose.project=logviewer-demo)"'
+    restart: "no"

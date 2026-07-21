@@ -1,0 +1,9 @@
+*.egg-info/
+*.pyc
+.DS_Store
+.fuse_hidden*
+.git-broken-lockissue/
+.pytest_cache/
+.venv/
+__pycache__/
+dist/
