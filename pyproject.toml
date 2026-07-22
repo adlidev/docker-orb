@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "docker-orb"
-version = "1.0.0"
+version = "1.0.1"
 description = "Interactive terminal UI for streaming and filtering Docker Compose container logs across multiple services"
 readme = "README.md"
 requires-python = ">=3.10"

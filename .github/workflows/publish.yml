@@ -70,3 +70,9 @@ jobs:
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # Safety net for re-running this job (workflow_dispatch, or a
+          # retried run) after a version already made it to PyPI — skips
+          # re-upload instead of failing, rather than actually enabling
+          # re-publishing the same version's files.
+          skip-existing: true
