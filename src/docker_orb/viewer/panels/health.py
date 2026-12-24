@@ -196,12 +196,12 @@ class HealthPanel(Vertical):
     def toggle_collapsed(self) -> None:
         self._collapsed = not self._collapsed
         self.query_one("#health-table").display = not self._collapsed
-        self.set_class(self._collapsed, "-collapsed")
         if self._collapsed:
             self._pre_collapse_height = self.styles.height
-            self.styles.height = "auto"
+            self.styles.height = None
         else:
             self.styles.height = self._pre_collapse_height
+        self.set_class(self._collapsed, "-collapsed")
         self.query_one(_HealthHeader).update_collapsed(self._collapsed)
 
 

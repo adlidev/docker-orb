@@ -345,15 +345,22 @@ class SinglePageWizard(Screen[SessionConfig | None]):
 
     # ── String helpers ────────────────────────────────────────────────────────
 
-    def _load_saved_strings(self) -> None:
-        from ..config import load_saved_strings
-        saved = load_saved_strings()
+    def _load_saved_strings(self) -> bool:
+        from ..config import ConfigFileError, SavedStrings, load_saved_strings
+        try:
+            saved = load_saved_strings()
+            ok = True
+        except ConfigFileError as exc:
+            self.notify(str(exc), severity="error", timeout=30, markup=False)
+            saved = SavedStrings()
+            ok = False
         self._saved_filters    = saved.filters
         self._saved_highlights = saved.highlights
         self._saved_monitors   = saved.monitors
         self._populate_string_checks("filter-checks", self._saved_filters,   [])
         self._populate_string_checks("hl-checks",     self._saved_highlights, [])
         self._populate_string_checks("mon-checks",    self._saved_monitors,   [])
+        return ok
 
     def _populate_string_checks(
         self,
@@ -384,8 +391,12 @@ class SinglePageWizard(Screen[SessionConfig | None]):
         sel.set_options(options if options else [("(no saved configs)", "__none__")])
 
     def _apply_saved_config(self, proj: str, name: str) -> None:
-        from ..config import load_session_config
-        cfg = load_session_config(proj, name)
+        from ..config import ConfigFileError, load_session_config
+        try:
+            cfg = load_session_config(proj, name)
+        except ConfigFileError as exc:
+            self.notify(str(exc), severity="error", timeout=30, markup=False)
+            return
         if cfg is None:
             return
 
@@ -512,8 +523,8 @@ class SinglePageWizard(Screen[SessionConfig | None]):
             case "edit-patterns-file":
                 self._open_patterns_file()
             case "reload-patterns":
-                self._load_saved_strings()
-                self.notify("Saved patterns reloaded")
+                if self._load_saved_strings():
+                    self.notify("Saved patterns reloaded")
             case "dep-all":
                 for cb in self.query("#dep-checks Checkbox"):
                     cb.value = True
@@ -578,7 +589,10 @@ class SinglePageWizard(Screen[SessionConfig | None]):
     # ── Launch ────────────────────────────────────────────────────────────────
 
     def _launch(self) -> None:
-        from ..config import add_to_saved_strings, parse_string_input
+        from ..config import (
+            ConfigFileError, PatternError, add_to_saved_strings, compile_patterns,
+            parse_string_input,
+        )
 
         proj = self._active_project()
         if not proj:
@@ -616,6 +630,8 @@ class SinglePageWizard(Screen[SessionConfig | None]):
             if since_raw:
                 since = since_raw
 
+        to_save: list[tuple[str, list[str]]] = []
+
         def collect(
             checks_id: str, saved: list[str], input_id: str, save_id: str
         ) -> list[str]:
@@ -631,7 +647,7 @@ class SinglePageWizard(Screen[SessionConfig | None]):
                 if truly_new:
                     cat = save_id.split("-")[0]
                     cat_map = {"filter": "filters", "hl": "highlights", "mon": "monitors"}
-                    add_to_saved_strings(cat_map[cat], truly_new)
+                    to_save.append((cat_map[cat], truly_new))
             return merged
 
         filters    = collect("filter-checks", self._saved_filters,    "filter-input", "filter-save")
@@ -639,6 +655,12 @@ class SinglePageWizard(Screen[SessionConfig | None]):
         monitors: list[str] = []
         if not is_dump:
             monitors = collect("mon-checks", self._saved_monitors, "mon-input", "mon-save")
+
+        try:
+            compile_patterns(filters + highlights + monitors)
+        except PatternError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
 
         filters_ignore_case    = self.query_one("#filter-icase", Checkbox).value
         highlights_ignore_case = self.query_one("#hl-icase",     Checkbox).value
@@ -681,6 +703,16 @@ class SinglePageWizard(Screen[SessionConfig | None]):
             collapse_repeats=collapse_repeats,
             name=save_name,
         )
+
+        try:
+            for category, strings in to_save:
+                add_to_saved_strings(category, strings)
+        except ConfigFileError as exc:
+            self.notify(
+                f"Patterns not saved. {exc}. Fix the file, or untick saving, to launch.",
+                severity="error", timeout=30, markup=False,
+            )
+            return
 
         if save_name:
             from ..config import save_session_config

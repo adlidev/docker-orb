@@ -5,7 +5,7 @@ All data passed between layers is typed via these dataclasses.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 
 
@@ -54,10 +54,10 @@ class ContainerStatus:
 class LogLine:
     container_name: str
     content: str             # raw log text
-    received_at: datetime = field(default_factory=datetime.now)
+    received_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     # The real per-line timestamp Docker attaches (from `docker logs
     # --timestamps`), parsed and stripped back out of `content`. None
-    # when unavailable (dump mode doesn't request it) or unparseable.
+    # when unparseable.
     # received_at is "when docker-orb read this"; log_timestamp is "when the
     # container actually emitted it" — used to interleave a backfill burst
     # (see ViewerApp._handle_backfill_line) since arrival order across

@@ -31,7 +31,7 @@ classifiers = [
     "Topic :: Utilities",
 ]
 dependencies = [
-    "textual>=0.61.0",
+    "textual>=6.7.0",
     "click>=8.1",
     "pyyaml>=6.0",
 ]

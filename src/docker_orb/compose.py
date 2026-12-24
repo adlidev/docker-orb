@@ -14,11 +14,8 @@ ordinary Docker containers carrying `com.docker.compose.*` labels) but
 keeping one subprocess per container mirrors kube-orb's per-pod architecture
 exactly, so the merge/color/filter machinery in viewer/ needed no changes.
 
-NOTE: --since duration semantics below are carried over from kube-orb's
-kubectl quirk-handling as a defensive default. Docker's own duration parsing
-for `docker logs --since` has not been verified against a live daemon in
-this environment — worth a smoke test against a real `docker compose`
-project before relying on it in production.
+NOTE: --since handling is carried over from kube-orb. The default ("1s") and
+durations like "1h" have been checked against a live Docker daemon.
 """
 from __future__ import annotations
 
@@ -27,7 +24,7 @@ import json
 import re
 import subprocess
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import datetime, timezone
 
 from .models import Service, LogLine, Container, ContainerStatus
 
@@ -43,6 +40,16 @@ def _run(args: list[str], check: bool = True) -> str:
         check=check,
     )
     return result.stdout.strip()
+
+
+def describe_error(exc: BaseException) -> str:
+    """A one-line reason to show the user for a failed `docker` call."""
+    if isinstance(exc, FileNotFoundError):
+        return "the `docker` command was not found on your PATH"
+    if isinstance(exc, subprocess.CalledProcessError):
+        detail = (exc.stderr or "").strip()
+        return detail.splitlines()[-1] if detail else f"`docker` exited with status {exc.returncode}"
+    return str(exc) or type(exc).__name__
 
 
 def _run_json_lines(args: list[str]) -> list[dict]:
@@ -96,6 +103,27 @@ def _split_timestamp(raw: str) -> tuple[datetime | None, str]:
     except ValueError:
         return None, raw
     return timestamp, raw[m.end():]
+
+
+# Docker stores a line longer than this many bytes in pieces, and with
+# --timestamps prefixes every piece, not just the first.
+_DOCKER_CHUNK = 16 * 1024
+_CHUNK_TIMESTAMP_RE = re.compile(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d) ")
+
+
+def _drop_chunk_timestamps(raw: bytes) -> bytes:
+    """Remove the timestamps docker inserts in the middle of a very long line."""
+    first = _CHUNK_TIMESTAMP_RE.match(raw)
+    if first is None or len(raw) - first.end() <= _DOCKER_CHUNK:
+        return raw
+    pieces = [first.group()]
+    start = first.end()
+    while start < len(raw):
+        end = start + _DOCKER_CHUNK
+        pieces.append(raw[start:end])
+        extra = _CHUNK_TIMESTAMP_RE.match(raw, end)
+        start = extra.end() if extra else end
+    return b"".join(pieces)
 
 
 # A --since value that is empty/zero in every unit ("0", "0s", "0h", ...).
@@ -288,11 +316,42 @@ def get_container_statuses(project: str, container_names: list[str]) -> list[Con
 
 # ─── Log streaming ─────────────────────────────────────────────────────────────
 
+class LogStreamError(RuntimeError):
+    """The log command failed. `lines` is what it returned before failing."""
+
+    def __init__(self, reason: str, lines: list[LogLine] | None = None) -> None:
+        super().__init__(reason)
+        self.lines = lines or []
+
+
+def _failure_reason(untimed: list[LogLine], returncode: int) -> str:
+    text = " ".join(l.content.strip() for l in untimed[-3:]).strip()
+    return text or f"`docker logs` exited with status {returncode}"
+
+
+async def _iter_lines(stream: asyncio.StreamReader) -> AsyncIterator[bytes]:
+    """
+    Yield newline-terminated lines of any length. StreamReader.readline()
+    raises once a line passes its 64 KB limit, which one large JSON log
+    entry is enough to do.
+    """
+    pending = bytearray()
+    while chunk := await stream.read(65536):
+        first, *rest = chunk.split(b"\n")
+        pending += first
+        for part in rest:
+            yield bytes(pending)
+            pending = bytearray(part)
+    if pending:
+        yield bytes(pending)
+
+
 async def stream_logs(
     container_name: str,
     project: str,
     since: str | None = None,
     tail: int | None = None,
+    resume_after: datetime | None = None,
 ) -> AsyncIterator[LogLine]:
     """
     Async generator yielding LogLine objects from a single container.
@@ -305,31 +364,56 @@ async def stream_logs(
     correctly. The timestamp is parsed and stripped back out of `content`,
     so displayed/matched text is identical to what --timestamps=false would
     have produced.
+
+    `docker logs` replays a container's stderr on its own stderr, so both are
+    read, through one pipe to keep them in order.
+
+    resume_after: pick up from this moment (inclusive) instead of applying
+    since/tail — see logorder.ResumePoint.
+
+    Raises LogStreamError if docker reports a failure.
     """
-    args = ["docker", "logs", "-f", "--timestamps", "--since", _normalize_since(since)]
-    if tail is not None:
-        args += ["--tail", str(tail)]
+    args = ["docker", "logs", "-f", "--timestamps"]
+    if resume_after is not None:
+        args += ["--since", resume_after.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")]
+    else:
+        args += ["--since", _normalize_since(since)]
+        if tail is not None:
+            args += ["--tail", str(tail)]
     args.append(container_name)
 
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.STDOUT,
     )
 
     assert proc.stdout is not None
+    # Every line of container output carries a timestamp, so one without is
+    # almost certainly docker's own error text. Hold it until we know: it's
+    # the reason if docker then fails, and an ordinary line otherwise.
+    untimed: list[LogLine] = []
     try:
-        while True:
-            line_bytes = await proc.stdout.readline()
-            if not line_bytes:
-                break
-            raw = line_bytes.decode(errors="replace").rstrip("\n")
-            log_time, content = _split_timestamp(raw)
-            yield LogLine(
+        async for raw_bytes in _iter_lines(proc.stdout):
+            log_time, content = _split_timestamp(
+                _drop_chunk_timestamps(raw_bytes).decode(errors="replace"))
+            line = LogLine(
                 container_name=container_name,
                 content=content,
                 log_timestamp=log_time,
             )
+            if log_time is None:
+                untimed.append(line)
+                continue
+            for held in untimed:
+                yield held
+            untimed.clear()
+            yield line
+        returncode = await proc.wait()
+        if returncode:
+            raise LogStreamError(_failure_reason(untimed, returncode))
+        for held in untimed:
+            yield held
     finally:
         try:
             proc.kill()
@@ -345,10 +429,13 @@ async def dump_logs(
     tail: int | None = None,
 ) -> list[LogLine]:
     """
-    Fetch a bounded set of log lines from a container (no follow).
-    Used in dump mode.
+    Fetch a bounded set of log lines from a container (no follow), stdout and
+    stderr together. Used in dump mode.
+
+    Raises LogStreamError if docker reports a failure; its `lines` holds
+    whatever was read first.
     """
-    args = ["docker", "logs", "--timestamps=false"]
+    args = ["docker", "logs", "--timestamps"]
     if since:
         args += ["--since", since]
     if tail is not None:
@@ -358,11 +445,23 @@ async def dump_logs(
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.STDOUT,
     )
     stdout, _ = await proc.communicate()
-    lines = stdout.decode(errors="replace").splitlines()
-    return [LogLine(container_name=container_name, content=line) for line in lines if line]
+    lines = []
+    for raw in stdout.split(b"\n"):
+        log_time, text = _split_timestamp(_drop_chunk_timestamps(raw).decode(errors="replace"))
+        for content in text.splitlines():
+            if content:
+                lines.append(LogLine(
+                    container_name=container_name, content=content, log_timestamp=log_time))
+    returncode = await proc.wait()
+    if returncode:
+        raise LogStreamError(
+            _failure_reason([l for l in lines if l.log_timestamp is None], returncode),
+            [l for l in lines if l.log_timestamp is not None],
+        )
+    return lines
 
 
 # ─── Container restart actions ─────────────────────────────────────────────────

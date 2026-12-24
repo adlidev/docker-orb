@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -24,7 +25,8 @@ from textual.widgets import Footer, Header, Input, Rule
 
 from .. import _scrollbar
 from ..colors import assign_colors
-from ..config import compile_patterns, matches
+from ..config import ConfigFileError, SavedStrings, compile_patterns, matches
+from ..logorder import ResumePoint, merge_by_time
 from ..models import LogLine, LogMode, SessionConfig
 from .panels.health import HealthPanel
 from .panels.main_stream import MainStreamPanel
@@ -61,6 +63,9 @@ class ViewerApp(App):
     # since this is meant to catch a burst, not hold a whole session.
     BACKFILL_BUFFER_CAP = 3000
 
+    # Wait before reconnecting a stream that ended; doubles while it keeps failing.
+    RECONNECT_SECONDS = 2.0
+
     BINDINGS = [
         Binding("f",       "edit_filters",    "Edit Filters",    show=True,  priority=True),
         Binding("h",       "edit_highlights", "Edit highlights", show=True,  priority=True),
@@ -87,9 +92,17 @@ class ViewerApp(App):
         self._highlight_patterns: list[re.Pattern] = compile_patterns(config.highlights, config.highlights_ignore_case)
         self._monitor_patterns:   list[re.Pattern] = compile_patterns(config.monitors,   config.monitors_ignore_case)
 
-        # Full log buffer — capped to avoid unbounded memory / slow rerenders
+        # Filters set before launch keep matching lines out of the buffer.
+        # Ones added while running only hide lines (see visible_buffer), so
+        # removing them brings the lines back.
+        self._ingest_filters: list[str] = list(config.filters)
+        self._ingest_patterns: list[re.Pattern] = list(self._filter_patterns)
+
+        # Full log buffer. A stream never ends, so it's capped; a dump is
+        # finite, and capping it would hide its oldest lines from search
+        # and save while they're still on screen.
         self._buffer: list[LogLine] = []
-        self._buffer_cap = 20_000
+        self._buffer_cap: int | None = 20_000 if self._is_stream else None
 
         # Container → color mapping
         self._color_map: dict[str, str] = {}
@@ -127,6 +140,10 @@ class ViewerApp(App):
                 )
         yield Rule()
         yield Footer()
+
+    def _notify_problem(self, message: str, severity: str = "error", timeout: float = 10) -> None:
+        """Show text that came from outside the app, so "[...]" in it isn't markup."""
+        self.notify(message, severity=severity, timeout=timeout, markup=False)
 
     def _side_panels(self) -> list[Vertical]:
         """Every panel other than MainStreamPanel that can be dragged/resized."""
@@ -176,6 +193,7 @@ class ViewerApp(App):
     async def on_mount(self) -> None:
         self.query_one(SearchPanel).display = False
         panel = self.query_one(MainStreamPanel)
+        panel.set_max_lines(self._buffer_cap)
         panel.set_color_mode(self._config.color_full_line)
         panel.set_wrap(self._config.line_wrap)
         panel.set_json_format(self._config.json_format)
@@ -198,14 +216,16 @@ class ViewerApp(App):
         from .. import compose as k
 
         # Resolve containers from selected services (blocking subprocess, runs in worker)
-        services = await asyncio.get_event_loop().run_in_executor(
-            None, k.get_services, self._config.project
-        )
-        dep_map = {d.name: d for d in services}
-        selected_deps = [dep_map[n] for n in self._config.services if n in dep_map]
-        containers = await asyncio.get_event_loop().run_in_executor(
-            None, k.get_containers_for_services, self._config.project, selected_deps
-        )
+        try:
+            services = await asyncio.to_thread(k.get_services, self._config.project)
+            dep_map = {d.name: d for d in services}
+            selected_deps = [dep_map[n] for n in self._config.services if n in dep_map]
+            containers = await asyncio.to_thread(
+                k.get_containers_for_services, self._config.project, selected_deps
+            )
+        except Exception as exc:
+            self._notify_problem(f"Could not list containers: {k.describe_error(exc)}", timeout=60)
+            return
 
         if not containers:
             self.notify("No containers found for selected services.", severity="error")
@@ -274,7 +294,7 @@ class ViewerApp(App):
                 return
             containers = k.get_containers_for_services(self._config.project, [dep])
         except Exception as exc:
-            self.notify(f"Failed to get containers: {exc}", severity="error")
+            self._notify_problem(f"Failed to get containers: {k.describe_error(exc)}")
             return
 
         if not containers:
@@ -314,63 +334,84 @@ class ViewerApp(App):
 
     async def _stream_container(self, container_name: str) -> None:
         from .. import compose as k
-        import time
-        backoff = 2.0
-        error_count = 0  # consecutive errors; reset on clean stream
+        backoff = self.RECONNECT_SECONDS
+        error_count = 0  # consecutive errors; reset once new lines arrive
+        resume = ResumePoint()
+        since, tail = self._config.since, self._config.tail
+        started = time.monotonic()
         while True:
             try:
-                batch: list[LogLine] = []
-                last_flush = time.monotonic()
-                async for line in k.stream_logs(
-                    container_name,
-                    self._config.project,
-                    since=self._config.since,
-                    tail=self._config.tail,
+                async for line in self._new_lines(
+                    k.stream_logs(
+                        container_name,
+                        self._config.project,
+                        since=since,
+                        tail=tail,
+                        resume_after=resume.after,
+                    ),
+                    resume,
                 ):
-                    batch.append(line)
-                    now = time.monotonic()
-                    if len(batch) >= 20 or (now - last_flush) >= 0.1:
-                        for l in batch:
-                            self._ingest(l)
-                        batch.clear()
-                        last_flush = now
-                        await asyncio.sleep(0)
-                for l in batch:
-                    self._ingest(l)
+                    error_count = 0
+                    backoff = self.RECONNECT_SECONDS
+                    self._ingest(line)
                 # Stream ended cleanly — reconnect silently
                 error_count = 0
-                backoff = 2.0
-                await asyncio.sleep(2)
+                backoff = self.RECONNECT_SECONDS
+                await asyncio.sleep(self.RECONNECT_SECONDS)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
                 error_count += 1
                 # Only notify on the first error per container; suppress repetitive reconnect spam
                 if error_count == 1:
-                    self.notify(f"{container_name}: stream error — {exc}",
-                                severity="warning", timeout=5)
+                    self._notify_problem(
+                        f"{container_name}: stream error, will keep trying — {k.describe_error(exc)}",
+                        severity="warning",
+                    )
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30.0)
 
+            resume.reconnecting()
+            if resume.after is None and not k.wants_backfill(self._config.since):
+                # Nothing shown yet, so there's no line to resume from: look
+                # back to when we started, to cover the time disconnected.
+                since = f"{int(time.monotonic() - started) + 2}s"
+
+    @staticmethod
+    async def _new_lines(stream, resume: ResumePoint):
+        """Lines from `stream` not already shown, giving the UI regular turns."""
+        count = 0
+        async for line in stream:
+            if resume.accept(line):
+                yield line
+            count += 1
+            if count % 20 == 0:
+                await asyncio.sleep(0)
+
     async def _load_dump(self, containers) -> None:
         from .. import compose as k
-        all_lines: list[LogLine] = []
+        sources: list[list[LogLine]] = []
         for container in containers:
-            lines = await k.dump_logs(
-                container.name,
-                self._config.project,
-                since=self._config.since,
-                tail=self._config.tail,
-            )
-            all_lines.extend(lines)
-        # Sort by receive time (they each have received_at from when fetched)
-        all_lines.sort(key=lambda l: l.received_at)
-        for line in all_lines:
+            try:
+                lines = await k.dump_logs(
+                    container.name,
+                    self._config.project,
+                    since=self._config.since,
+                    tail=self._config.tail,
+                )
+            except Exception as exc:
+                lines = getattr(exc, "lines", [])
+                self._notify_problem(
+                    f"{container.name}: could not read all logs — {k.describe_error(exc)}", timeout=60)
+            sources.append(lines)
+        for i, line in enumerate(merge_by_time(sources), 1):
             self._ingest(line)
+            if i % 500 == 0:
+                await asyncio.sleep(0)
 
     def _ingest(self, line: LogLine) -> None:
         """Process one incoming log line through filters and routing."""
-        if self._filter_patterns and matches(line.content, self._filter_patterns):
+        if matches(line.content, self._ingest_patterns):
             return
 
         if self._backfill_pending is not None:
@@ -378,8 +419,11 @@ class ViewerApp(App):
             return
 
         self._buffer.append(line)
-        if len(self._buffer) > self._buffer_cap:
+        if self._buffer_cap is not None and len(self._buffer) > self._buffer_cap:
             del self._buffer[: self._buffer_cap // 10]  # trim 10% at a time
+
+        if self._is_hidden(line):
+            return
 
         if self._paused:
             self._pending_lines.append(line)
@@ -390,6 +434,16 @@ class ViewerApp(App):
             return
 
         self._deliver_to_panels(line)
+
+    def _is_hidden(self, line: LogLine) -> bool:
+        return matches(line.content, self._filter_patterns)
+
+    def visible_buffer(self) -> list[LogLine]:
+        """The buffered lines the current filters let through. Everything that
+        shows, searches or saves the session reads this, so they all agree."""
+        if not self._filter_patterns:
+            return self._buffer
+        return [line for line in self._buffer if not self._is_hidden(line)]
 
     def _deliver_to_panels(self, line: LogLine) -> None:
         color = self._color_map.get(line.container_name, "#ffffff")
@@ -485,7 +539,10 @@ class ViewerApp(App):
 
     def update_filters(self, new_strings: list[str]) -> None:
         self._config.filters = new_strings
-        self._filter_patterns = compile_patterns(new_strings, self._config.filters_ignore_case)
+        ignore_case = self._config.filters_ignore_case
+        self._filter_patterns = compile_patterns(new_strings, ignore_case)
+        self._ingest_filters = [s for s in self._ingest_filters if s in new_strings]
+        self._ingest_patterns = compile_patterns(self._ingest_filters, ignore_case)
 
     def update_highlights(self, new_strings: list[str]) -> None:
         self._config.highlights = new_strings
@@ -507,9 +564,9 @@ class ViewerApp(App):
         and re-shows everything buffered while the modal was open.
         """
         self._rerender_main_stream()
+        self._rerun_search()
         if self._is_stream:
-            self.query_one(MonitorPanel).rebuild(self._buffer)
-        if self._is_stream:
+            self.query_one(MonitorPanel).rebuild(self.visible_buffer())
             self._pending_lines.clear()
             self._paused_since_last_ui = 0
             self._paused = False
@@ -520,13 +577,16 @@ class ViewerApp(App):
         """Replay buffer through updated filters and highlights."""
         panel = self.query_one(MainStreamPanel)
         panel.clear()
-        for line in self._buffer:
-            if self._filter_patterns and matches(line.content, self._filter_patterns):
-                continue
+        for line in self.visible_buffer():
             color = self._color_map.get(line.container_name, "#ffffff")
             hl = self._highlight_patterns if (self._highlight_patterns and
                  matches(line.content, self._highlight_patterns)) else None
             panel.add_line(line, color, hl)
+
+    def _rerun_search(self) -> None:
+        search_panel = self.query_one(SearchPanel)
+        query = search_panel.query_one("#search-input", Input).value
+        search_panel.search(self.visible_buffer(), query)
 
     # ── Health polling ─────────────────────────────────────────────────────────
 
@@ -535,8 +595,22 @@ class ViewerApp(App):
         interval = max(1, self._config.health.interval_minutes) * 60
         baseline: dict[str, int] = {}   # container_name → restart count at session start
 
+        failing = False
         while True:
-            statuses = k.get_container_statuses(self._config.project, container_names)
+            try:
+                statuses = await asyncio.to_thread(
+                    k.get_container_statuses, self._config.project, container_names
+                )
+                failing = False
+            except Exception as exc:
+                if not failing:
+                    self._notify_problem(
+                        f"Health check failed, will keep trying: {k.describe_error(exc)}",
+                        severity="warning",
+                    )
+                failing = True
+                await asyncio.sleep(interval)
+                continue
             health_panel = self.query_one(HealthPanel)
             threshold = self._config.health.restart_threshold
 
@@ -559,26 +633,43 @@ class ViewerApp(App):
             return
         self.set_paused(not self._paused)
 
-    def action_edit_filters(self) -> None:
+    def _saved_strings(self) -> SavedStrings:
+        """Saved patterns, or none (and say why) if the file can't be read."""
         from ..config import load_saved_strings
+        try:
+            return load_saved_strings()
+        except ConfigFileError as exc:
+            self._notify_problem(str(exc), timeout=30)
+            return SavedStrings()
+
+    def _save_new_strings(self, category: str, strings: list[str]) -> None:
+        from ..config import add_to_saved_strings, load_saved_strings
+        try:
+            saved = getattr(load_saved_strings(), category)
+            truly_new = [s for s in strings if s not in saved]
+            if truly_new:
+                add_to_saved_strings(category, truly_new)
+                self.notify(f"Saved {len(truly_new)} {category[:-1]}(s) to saved settings")
+        except (ConfigFileError, OSError) as exc:
+            self._notify_problem(f"Pattern applied but not saved. {exc}", timeout=30)
+
+    def action_edit_filters(self) -> None:
         self.push_screen(
-            StringEditModal("filters", self._config.filters, load_saved_strings().filters),
+            StringEditModal("filters", self._config.filters, self._saved_strings().filters),
             self._on_filters_edited,
         )
 
     def action_edit_highlights(self) -> None:
-        from ..config import load_saved_strings
         self.push_screen(
-            StringEditModal("highlights", self._config.highlights, load_saved_strings().highlights),
+            StringEditModal("highlights", self._config.highlights, self._saved_strings().highlights),
             self._on_highlights_edited,
         )
 
     def action_edit_monitors(self) -> None:
         if not self._is_stream:
             return
-        from ..config import load_saved_strings
         self.push_screen(
-            StringEditModal("monitors", self._config.monitors, load_saved_strings().monitors),
+            StringEditModal("monitors", self._config.monitors, self._saved_strings().monitors),
             self._on_monitors_edited,
         )
 
@@ -586,12 +677,7 @@ class ViewerApp(App):
         if result is not None:
             new_strings, save = result
             if save:
-                from ..config import add_to_saved_strings, load_saved_strings
-                saved = load_saved_strings().filters
-                truly_new = [s for s in new_strings if s not in saved]
-                if truly_new:
-                    add_to_saved_strings("filters", truly_new)
-                    self.notify(f"Saved {len(truly_new)} filter(s) to saved settings")
+                self._save_new_strings("filters", new_strings)
             self.update_filters(new_strings)
         # Resume live-follow on close, whether applied or cancelled.
         self._apply_edits_and_resume()
@@ -600,12 +686,7 @@ class ViewerApp(App):
         if result is not None:
             new_strings, save = result
             if save:
-                from ..config import add_to_saved_strings, load_saved_strings
-                saved = load_saved_strings().highlights
-                truly_new = [s for s in new_strings if s not in saved]
-                if truly_new:
-                    add_to_saved_strings("highlights", truly_new)
-                    self.notify(f"Saved {len(truly_new)} highlight(s) to saved settings")
+                self._save_new_strings("highlights", new_strings)
             self.update_highlights(new_strings)
         self._apply_edits_and_resume()
 
@@ -613,12 +694,7 @@ class ViewerApp(App):
         if result is not None:
             new_strings, save = result
             if save:
-                from ..config import add_to_saved_strings, load_saved_strings
-                saved = load_saved_strings().monitors
-                truly_new = [s for s in new_strings if s not in saved]
-                if truly_new:
-                    add_to_saved_strings("monitors", truly_new)
-                    self.notify(f"Saved {len(truly_new)} monitor(s) to saved settings")
+                self._save_new_strings("monitors", new_strings)
             self.update_monitors(new_strings)
         self._apply_edits_and_resume()
 
@@ -634,13 +710,13 @@ class ViewerApp(App):
     def _do_save(self, path_str: str | None) -> None:
         if not path_str:
             return
-        path = Path(path_str)
-        lines = [line.display for line in self._buffer]
+        path = Path(path_str).expanduser()
+        lines = [line.display for line in self.visible_buffer()]
         try:
             path.write_text("\n".join(lines) + "\n")
-            self.notify(f"Saved {len(lines)} lines to {path}", severity="information")
+            self.notify(f"Saved {len(lines)} lines to {path}", markup=False)
         except OSError as exc:
-            self.notify(f"Save failed: {exc}", severity="error")
+            self._notify_problem(f"Save failed: {exc}")
 
     def action_toggle_color(self) -> None:
         self._config.color_full_line = not self._config.color_full_line
@@ -649,15 +725,13 @@ class ViewerApp(App):
         self.query_one(MainStreamPanel).set_color_mode(full_line)
         self._rerender_main_stream()
 
-        search_panel = self.query_one(SearchPanel)
-        search_panel.set_color_mode(full_line)
-        query = search_panel.query_one("#search-input", Input).value
-        search_panel.search(self._buffer, query)
+        self.query_one(SearchPanel).set_color_mode(full_line)
+        self._rerun_search()
 
         if self._is_stream:
             monitor_panel = self.query_one(MonitorPanel)
             monitor_panel.set_color_mode(full_line)
-            monitor_panel.rebuild(self._buffer)
+            monitor_panel.rebuild(self.visible_buffer())
 
         mode = "full line" if full_line else "name only"
         self.notify(f"Color mode: {mode}")
@@ -707,7 +781,7 @@ class ViewerApp(App):
         essentially unrelated lines from whichever other container happened to log
         around the same moment, not anything that led up to the hit.
         """
-        container_lines = [l for l in self._buffer if l.container_name == target.container_name]
+        container_lines = [l for l in self.visible_buffer() if l.container_name == target.container_name]
         # Try identity first, fall back to content match if buffer was trimmed
         idx = next((i for i, l in enumerate(container_lines) if l is target), None)
         if idx is None:
@@ -802,20 +876,19 @@ class ViewerApp(App):
     def _jump_to_line(self, target: LogLine) -> None:
         """Rebuild the main stream showing context around target, with it highlighted."""
         # Try identity first, fall back to content match if buffer was trimmed
-        idx = next((i for i, l in enumerate(self._buffer) if l is target), None)
+        visible = self.visible_buffer()
+        idx = next((i for i, l in enumerate(visible) if l is target), None)
         if idx is None:
-            idx = next((i for i, l in enumerate(self._buffer)
+            idx = next((i for i, l in enumerate(visible)
                         if l.container_name == target.container_name and l.content == target.content), None)
         if idx is None:
             self.notify("Line no longer in buffer.", severity="warning")
             return
         start = max(0, idx - 100)
-        context = self._buffer[start: idx + 11]
+        context = visible[start: idx + 11]
         panel = self.query_one(MainStreamPanel)
         panel.clear()
         for line in context:
-            if self._filter_patterns and matches(line.content, self._filter_patterns):
-                continue
             color = self._color_map.get(line.container_name, "#ffffff")
             is_target = line is target
             hl = self._highlight_patterns if (not is_target and self._highlight_patterns and

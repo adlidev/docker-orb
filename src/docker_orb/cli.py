@@ -6,7 +6,9 @@ launches directly. Otherwise (or with --wizard), the interactive wizard runs.
 """
 from __future__ import annotations
 
+import subprocess
 import sys
+from typing import NoReturn
 
 import click
 
@@ -79,7 +81,10 @@ def main(
     """
     from . import compose as k
     from .config import (
+        ConfigFileError,
+        PatternError,
         add_to_saved_strings,
+        compile_patterns,
         load_session_config,
         parse_string_input,
         save_session_config,
@@ -87,7 +92,10 @@ def main(
 
     # ── Resolve project ────────────────────────────────────────────────────
     if project is None:
-        project = k.get_current_project()
+        try:
+            project = k.get_current_project()
+        except (OSError, subprocess.CalledProcessError) as exc:
+            _fail(f"Could not list projects: {k.describe_error(exc)}")
 
     # ── Decide: wizard or direct launch ─────────────────────────────────────
     needs_wizard = wizard or (not containers and not all_containers and not config_name)
@@ -98,7 +106,10 @@ def main(
     # ── Load saved config (pre-fill) ─────────────────────────────────────────
     session: SessionConfig | None = None
     if config_name:
-        session = load_session_config(project, config_name)
+        try:
+            session = load_session_config(project, config_name)
+        except ConfigFileError as exc:
+            _fail(str(exc))
         if session is None:
             click.echo(f"No saved config '{config_name}' found for project '{project}'.",
                        err=True)
@@ -112,7 +123,10 @@ def main(
     if containers:
         session.services = list(containers)
     elif all_containers:
-        session.services = [svc.name for svc in k.get_services(project)]
+        try:
+            session.services = [svc.name for svc in k.get_services(project)]
+        except (OSError, subprocess.CalledProcessError) as exc:
+            _fail(f"Could not list services: {k.describe_error(exc)}")
 
     session.mode = LogMode(mode)
     if tail is not None:
@@ -141,6 +155,11 @@ def main(
         click.echo("No services specified. Use --container NAME or --all-containers.", err=True)
         sys.exit(1)
 
+    try:
+        compile_patterns(session.filters + session.highlights + session.monitors)
+    except PatternError as exc:
+        _fail(str(exc))
+
     # ── Optionally save config ────────────────────────────────────────────────
     if save_config:
         session.name = save_config
@@ -149,6 +168,11 @@ def main(
 
     # ── Launch viewer ─────────────────────────────────────────────────────────
     _run_viewer(session)
+
+
+def _fail(message: str) -> NoReturn:
+    click.echo(message, err=True)
+    sys.exit(1)
 
 
 def _run_wizard(project: str) -> None:
