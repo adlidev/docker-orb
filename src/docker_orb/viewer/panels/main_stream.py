@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import re
 
+from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
 from textual.binding import Binding
+from textual.strip import Strip
 from textual.widgets import RichLog, Static
 from textual.containers import Vertical
 
@@ -114,6 +116,7 @@ class MainStreamPanel(Vertical):
         self._json_format = False
         self._json_lines: dict[int, ParsedJsonLine] = {}
         self._next_line_idx = 0
+        self._max_lines: int | None = None
         self._collapse_repeats = False
         # (line, color) of the most recently WRITTEN line, while collapsing
         # is on — used to recognize the next line as a repeat of it.
@@ -125,6 +128,11 @@ class MainStreamPanel(Vertical):
 
     def set_wrap(self, wrap: bool) -> None:
         self.query_one(_LogDisplay).wrap = wrap
+
+    def set_max_lines(self, max_lines: int | None) -> None:
+        """Keep only this many rows (and their parsed JSON), or all if None."""
+        self._max_lines = max_lines
+        self.query_one(_LogDisplay).max_lines = max_lines
 
     def set_json_format(self, enabled: bool) -> None:
         self._json_format = enabled
@@ -240,6 +248,8 @@ class MainStreamPanel(Vertical):
             idx = self._next_line_idx
             self._next_line_idx += 1
             self._json_lines[idx] = parsed
+            if self._max_lines is not None:
+                self._json_lines.pop(idx - self._max_lines, None)
             text.stylize(Style(meta={"line_idx": idx}), 0, len(text))
 
         log.write(text)
@@ -265,7 +275,6 @@ class MainStreamPanel(Vertical):
         log = self.query_one(_LogDisplay)
         self._collapsed = not self._collapsed
         log.display = not self._collapsed
-        self.set_class(self._collapsed, "-collapsed")
         # The CSS class alone doesn't reliably win over an inline height set
         # by a previous drag-resize/pane-size-modal action (inline styles
         # take precedence over stylesheet rules), so also set/restore the
@@ -273,9 +282,10 @@ class MainStreamPanel(Vertical):
         # its old reserved space instead of giving it back to MainStreamPanel.
         if self._collapsed:
             self._pre_collapse_height = self.styles.height
-            self.styles.height = "auto"
+            self.styles.height = None
         else:
             self.styles.height = self._pre_collapse_height
+        self.set_class(self._collapsed, "-collapsed")
         self.query_one(_StreamHeader).update_collapsed(self._collapsed)
 
 
@@ -343,6 +353,63 @@ class _LogDisplay(RichLog):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.selected_line_idx: int | None = None
+
+    # ── Selecting and copying text ──
+    # RichLog draws its own strips and doesn't take part in Textual's text
+    # selection, so tell it which text is where, what is selected, and how
+    # that looks. Offsets are (character, row) in the whole log.
+
+    def get_selection(self, selection) -> tuple[str, str] | None:
+        rows = []
+        for y, strip in enumerate(self.lines):
+            span = selection.get_span(y)
+            if span is not None:
+                start, end = span
+                # Rows are padded to the panel's width; don't copy that.
+                rows.append(strip.text.rstrip()[start:None if end == -1 else end])
+        return "\n".join(rows), "\n"
+
+    def render_line(self, y: int) -> Strip:
+        strip = super().render_line(y)
+        scroll_x, scroll_y = self.scroll_offset
+        row = scroll_y + y
+        if row >= len(self.lines):
+            return strip
+        selection = self.text_selection
+        span = selection.get_span(row) if selection is not None else None
+        if span is not None:
+            start, end = span
+            text_end = len(self.lines[row].text.rstrip())
+            end = text_end if end == -1 else min(end, text_end)
+            strip = self._highlight(strip, start - scroll_x, end - scroll_x)
+        return strip.apply_offsets(scroll_x, row)
+
+    def _highlight(self, strip: Strip, start: int, end: int) -> Strip:
+        """Give characters start..end the selection background, keeping their colors."""
+        background = self.screen.get_component_rich_style("screen--selection").bgcolor
+        selected = Style(bgcolor=background)
+        segments = []
+        x = 0
+        for text, style, _ in strip:
+            a = min(max(start - x, 0), len(text))
+            b = min(max(end - x, a), len(text))
+            for part, is_selected in ((text[:a], False), (text[a:b], True), (text[b:], False)):
+                if part:
+                    segments.append(Segment(
+                        part, (style or Style()) + selected if is_selected else style))
+            x += len(text)
+        return Strip(segments, strip.cell_length)
+
+    def clear(self):
+        # A selection left over from the old contents would mark the wrong text.
+        if self.is_attached and self.text_selection is not None:
+            self.screen.clear_selection()
+        return super().clear()
+
+    def on_mouse_down(self) -> None:
+        # Pause as a drag starts, so the text being selected holds still.
+        if hasattr(self.app, "set_paused"):
+            self.app.set_paused(True)  # type: ignore[union-attr]
 
     def on_scroll_up(self) -> None:
         # ScrollUp message = clicking the scrollbar track above the thumb.

@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import pytest
 
 from docker_orb import compose as k
-from docker_orb.compose import _normalize_since, _split_timestamp, wants_backfill
+from docker_orb.compose import _drop_chunk_timestamps, _normalize_since, _split_timestamp, wants_backfill
 
 
 class _FakeProcess:
@@ -186,3 +186,37 @@ class TestStreamLogsDumpMode:
         await k.dump_logs("mypod", "proj")
 
         assert "--since" not in captured["args"]
+
+
+class TestStderrIsRead:
+    """`docker logs` sends a container's stderr to its own stderr."""
+
+    async def test_stream_and_dump_include_stderr_in_order(self, tmp_path, monkeypatch):
+        exe = tmp_path / "docker"
+        exe.write_text(
+            "#!/bin/sh\n"
+            "echo '2026-01-01T00:00:01Z out 1'\n"
+            "echo '2026-01-01T00:00:02Z err 1' >&2\n"
+            "echo '2026-01-01T00:00:03Z out 2'\n"
+        )
+        exe.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+
+        expected = ["out 1", "err 1", "out 2"]
+        assert [l.content async for l in k.stream_logs("c", "proj")] == expected
+        assert [l.content for l in await k.dump_logs("c", "proj")] == expected
+
+
+class TestLongLines:
+    TS = b"2026-01-01T00:00:01.123456789Z "
+
+    def test_timestamps_docker_inserts_are_removed(self):
+        body = bytes(range(97, 123)) * 2000  # 52,000 bytes: four pieces
+        size = 16 * 1024
+        raw = b"".join(self.TS + body[i:i + size] for i in range(0, len(body), size))
+        assert _drop_chunk_timestamps(raw) == self.TS + body
+
+    def test_a_timestamp_the_program_logged_is_kept(self):
+        for raw in (self.TS + b"at " + self.TS + b"ok",
+                    self.TS + b"x" * 9000 + self.TS + b"y" * 9000):
+            assert _drop_chunk_timestamps(raw) == raw

@@ -23,8 +23,11 @@ from ...models import LogLine
 from ..widgets import DragResizeHeader
 
 # Cap the number of rendered rows to avoid layout slowdown with large hit counts.
-# _lines tracks the true total; only the most recent MAX_ROWS are shown.
+# The header counts every hit; only the most recent MAX_ROWS are shown.
 _MAX_ROWS = 500
+
+# Hits remembered beyond the visible rows; a stream can run for days.
+_MAX_HITS = 20_000
 
 # Two clicks on the same row within this window count as a double-click.
 _DOUBLE_CLICK_SECONDS = 0.5
@@ -46,6 +49,7 @@ class MonitorPanel(Vertical):
         self._collapsed = False
         self._pre_collapse_height = None
         self._lines: list[LogLine] = []
+        self._total = 0
         self._color_map: dict[str, str] = {}
         self._color_full_line = False
         self._patterns: list[re.Pattern] = []
@@ -70,7 +74,10 @@ class MonitorPanel(Vertical):
         sc.set_class(not wrap, "wrap-off")
 
     def add_line(self, line: LogLine, color: str) -> None:
+        self._total += 1
         self._lines.append(line)
+        if len(self._lines) > _MAX_HITS:
+            del self._lines[: _MAX_HITS // 10]
         scroll = self.query_one("#monitor-scroll", ScrollableContainer)
         inner = self.query_one("#monitor-list", Vertical)
 
@@ -87,7 +94,7 @@ class MonitorPanel(Vertical):
         if at_top:
             scroll.scroll_home(animate=False)
 
-        self.query_one(_MonitorHeader).update_count(len(self._lines))
+        self.query_one(_MonitorHeader).update_count(self._total)
 
     def rebuild(self, buffer: list[LogLine]) -> None:
         """
@@ -105,6 +112,7 @@ class MonitorPanel(Vertical):
             else []
         )
         self._lines = matched
+        self._total = len(matched)
 
         # Render only the most recent _MAX_ROWS, prepending in order so the
         # newest hit ends up on top (matching add_line's ordering).
@@ -112,17 +120,17 @@ class MonitorPanel(Vertical):
             color = self._color_map.get(line.container_name, "#ffffff")
             inner.mount(_MonitorRow(_build_text(line, color, self._patterns, self._color_full_line), line), before=0)
 
-        self.query_one(_MonitorHeader).update_count(len(self._lines))
+        self.query_one(_MonitorHeader).update_count(self._total)
 
     def toggle_collapsed(self) -> None:
         self._collapsed = not self._collapsed
         self.query_one("#monitor-scroll").display = not self._collapsed
-        self.set_class(self._collapsed, "-collapsed")
         if self._collapsed:
             self._pre_collapse_height = self.styles.height
-            self.styles.height = "auto"
+            self.styles.height = None
         else:
             self.styles.height = self._pre_collapse_height
+        self.set_class(self._collapsed, "-collapsed")
         self.query_one(_MonitorHeader).update_collapsed(self._collapsed)
 
 

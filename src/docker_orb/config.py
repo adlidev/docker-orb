@@ -26,11 +26,35 @@ def _ensure_dirs() -> None:
     PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
+class ConfigFileError(Exception):
+    """A config file exists but can't be used, e.g. a typo from hand-editing."""
+
+    def __init__(self, path: Path, reason: str) -> None:
+        super().__init__(f"Can't read {path}: {reason}")
+        self.path = path
+
+
+class PatternError(ValueError):
+    """A /regex/ pattern that doesn't compile."""
+
+
 def _load_yaml(path: Path) -> dict:
     if not path.exists():
         return {}
-    with path.open() as f:
-        return yaml.safe_load(f) or {}
+    try:
+        with path.open() as f:
+            data = yaml.safe_load(f)
+    except yaml.MarkedYAMLError as exc:
+        mark = exc.problem_mark
+        where = f" on line {mark.line + 1}" if mark else ""
+        raise ConfigFileError(path, f"{exc.problem or 'invalid YAML'}{where}") from exc
+    except (yaml.YAMLError, UnicodeDecodeError) as exc:
+        raise ConfigFileError(path, "invalid YAML") from exc
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigFileError(path, "expected a list of settings (name: value)")
+    return data
 
 
 def _normalize_string_list(value: object) -> list[str]:
@@ -103,10 +127,14 @@ def compile_pattern(s: str, ignore_case: bool = False) -> re.Pattern:
     Compile a match string into a regex Pattern.
     /pattern/ strings are compiled as regex.
     Plain strings are compiled as literal (re.escape).
+    Raises PatternError if a regex is invalid.
     """
     flags = re.IGNORECASE if ignore_case else 0
     if is_regex_pattern(s):
-        return re.compile(s[1:-1], flags)
+        try:
+            return re.compile(s[1:-1], flags)
+        except re.error as exc:
+            raise PatternError(f"Invalid regex {s}: {exc}") from exc
     return re.compile(re.escape(s), flags)
 
 
@@ -186,11 +214,16 @@ def load_session_config(project: str, name: str) -> SessionConfig | None:
     if not data:
         return None
 
-    health_data = data.get("health", {})
+    try:
+        mode = LogMode(data.get("mode", "stream"))
+    except ValueError as exc:
+        raise ConfigFileError(path, str(exc)) from exc
+
+    health_data = data.get("health") or {}
     return SessionConfig(
         project=project,
         services=data.get("services", []),
-        mode=LogMode(data.get("mode", "stream")),
+        mode=mode,
         tail=data.get("tail"),
         since=data.get("since"),
         filters=_normalize_string_list(data.get("filters", [])),

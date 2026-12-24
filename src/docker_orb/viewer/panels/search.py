@@ -26,6 +26,9 @@ class SearchPanel(Vertical):
 
     DEFAULT_HEIGHT = "20%"
 
+    # Only the newest matches get a row; laying out thousands is slow.
+    MAX_ROWS = 500
+
     BINDINGS = [
         Binding("escape", "close", "Close search", show=False),
     ]
@@ -81,9 +84,10 @@ class SearchPanel(Vertical):
 
         self._pattern = pattern
         matched = [line for line in buffer if pattern.search(line.content)]
-        self._results = matched
+        # One entry per row, so a row's index finds its line.
+        self._results = matched[-self.MAX_ROWS:]
 
-        for line in matched[-500:]:
+        for line in self._results:
             color = self._color_map.get(line.container_name, "#ffffff")
             text = Text()
             if self._color_full_line:
@@ -95,7 +99,7 @@ class SearchPanel(Vertical):
                 _append_highlighted(text, line.content, pattern)
             lv.append(ListItem(Label(text)))
 
-        self.query_one(_SearchHeader).update_count(len(matched))
+        self.query_one(_SearchHeader).update_count(len(matched), shown=len(self._results))
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         idx = event.list_view.index
@@ -120,19 +124,19 @@ class SearchPanel(Vertical):
     async def _debounced_search(self, query: str) -> None:
         await asyncio.sleep(0.3)
         app = self.app
-        if hasattr(app, "_buffer"):
-            self.search(app._buffer, query)  # type: ignore[union-attr]
+        if hasattr(app, "visible_buffer"):
+            self.search(app.visible_buffer(), query)  # type: ignore[union-attr]
 
     def toggle_collapsed(self) -> None:
         self._collapsed = not self._collapsed
         for widget in self.query("#search-input, #search-results"):
             widget.display = not self._collapsed
-        self.set_class(self._collapsed, "-collapsed")
         if self._collapsed:
             self._pre_collapse_height = self.styles.height
-            self.styles.height = "auto"
+            self.styles.height = None
         else:
             self.styles.height = self._pre_collapse_height
+        self.set_class(self._collapsed, "-collapsed")
         self.query_one(_SearchHeader).update_collapsed(self._collapsed)
 
     def action_close(self) -> None:
@@ -164,11 +168,13 @@ class _SearchHeader(DragResizeHeader):
     def __init__(self, **kwargs) -> None:
         super().__init__("", markup=True, **kwargs)
         self._count = 0
+        self._shown = 0
         self._collapsed = False
         self._refresh()
 
-    def update_count(self, count: int) -> None:
+    def update_count(self, count: int, shown: int | None = None) -> None:
         self._count = count
+        self._shown = count if shown is None else shown
         self._refresh()
 
     def update_collapsed(self, collapsed: bool) -> None:
@@ -178,5 +184,7 @@ class _SearchHeader(DragResizeHeader):
     def _refresh(self) -> None:
         arrow = "▶" if self._collapsed else "▼"
         suffix = f" ({self._count} results)" if self._count else ""
+        if self._shown < self._count:
+            suffix = f" ({self._count} results, showing newest {self._shown})"
         hint = "" if self._collapsed else "  [dim]/ or Esc to close[/dim]"
         self.update(f"{arrow} Search{suffix}{hint}")

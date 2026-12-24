@@ -190,16 +190,11 @@ ListView.wrap-off ListItem Label {
 
 /* ── Collapsed state ─────────────────────────────────────────────────────── */
 
-/* Panels shrink to header-only height when collapsed. auto (not a fixed 1)
-   because SearchPanel/MonitorPanel/HealthPanel also carry a border-top —
-   a hardcoded height: 1 leaves no room for that border row and clips the
-   header (with the collapse arrow) out of view entirely, along with any
-   way to click it back open. auto sizes to whatever the visible header
-   plus border chrome actually need. */
+/* Panels shrink to header-only height when collapsed */
 MainStreamPanel.-collapsed,
 SearchPanel.-collapsed,
 MonitorPanel.-collapsed,
 HealthPanel.-collapsed {
-    height: auto;
+    height: 1;
     min-height: 1;
 }

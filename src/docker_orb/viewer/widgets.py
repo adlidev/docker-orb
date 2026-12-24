@@ -20,7 +20,7 @@ from textual.content import Content
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Input, Label, Static
 
-from ..config import parse_string_input
+from ..config import PatternError, compile_patterns, parse_string_input
 from ..models import LogLine
 
 
@@ -148,8 +148,8 @@ class StringEditModal(ModalScreen[tuple[list[str], bool] | None]):
             yield Input(id="string-edit-input", placeholder="Add new (comma-separated) …")
             yield Checkbox("Save new to saved settings", id="string-edit-save", value=True)
             yield Horizontal(
-                Button("Apply [Enter]", variant="primary", id="string-edit-apply"),
-                Button("Cancel [Esc]", id="string-edit-cancel"),
+                Button("Apply \\[Enter]", variant="primary", id="string-edit-apply"),
+                Button("Cancel \\[Esc]", id="string-edit-cancel"),
             )
 
     def on_mount(self) -> None:
@@ -181,6 +181,11 @@ class StringEditModal(ModalScreen[tuple[list[str], bool] | None]):
         new_strings = parse_string_input(raw) if raw else []
         checked = self._checked()
         merged = checked + [s for s in new_strings if s not in checked]
+        try:
+            compile_patterns(merged)
+        except PatternError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
         save = self.query_one("#string-edit-save", Checkbox).value and bool(new_strings)
         self.dismiss((merged, save))
 
@@ -219,8 +224,8 @@ class ConfirmDialog(ModalScreen[bool]):
     def compose(self) -> ComposeResult:
         yield Static(self._message, id="confirm-msg")
         yield Horizontal(
-            Button("Yes [Y]", variant="error",   id="confirm-yes"),
-            Button("No  [N]", variant="primary", id="confirm-no"),
+            Button("Yes \\[Y]", variant="error",   id="confirm-yes"),
+            Button("No  \\[N]", variant="primary", id="confirm-no"),
         )
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -250,8 +255,8 @@ class SaveDialog(ModalScreen[str | None]):
         yield Static("Save log buffer to file:  [dim]Enter to save · Esc to cancel[/dim]", id="save-label", markup=True)
         yield Input(value=self._default, id="save-input")
         yield Horizontal(
-            Button("Save [Enter]", variant="primary", id="save-go"),
-            Button("Cancel [Esc]", id="save-cancel"),
+            Button("Save \\[Enter]", variant="primary", id="save-go"),
+            Button("Cancel \\[Esc]", id="save-cancel"),
         )
 
     def on_mount(self) -> None:
@@ -340,8 +345,8 @@ class ContainerSelectorModal(ModalScreen[list[str] | None]):
                 id="container-checks-scroll",
             )
             yield Horizontal(
-                Button("Apply [Enter]", variant="primary", id="container-sel-apply"),
-                Button("Cancel [Esc]", id="container-sel-cancel"),
+                Button("Apply \\[Enter]", variant="primary", id="container-sel-apply"),
+                Button("Cancel \\[Esc]", id="container-sel-cancel"),
             )
 
     def on_mount(self) -> None:
@@ -457,8 +462,8 @@ class PaneSizeModal(ModalScreen[dict[str, int] | None]):
                     yield Input(value=str(pct), id=f"pane-size-{label.lower()}", type="integer")
                     yield Static("%")
             yield Horizontal(
-                Button("Apply [Enter]", variant="primary", id="pane-size-apply"),
-                Button("Cancel [Esc]", id="pane-size-cancel"),
+                Button("Apply \\[Enter]", variant="primary", id="pane-size-apply"),
+                Button("Cancel \\[Esc]", id="pane-size-cancel"),
             )
 
     def on_mount(self) -> None:

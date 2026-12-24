@@ -112,7 +112,8 @@ dismisses the selected row.
 ### Panels
 
 - **Main stream** — the primary merged, colorized log view. Click a panel's
-  header to collapse/expand it.
+  header to collapse/expand it. Drag across text to select it and press
+  `Ctrl+C` to copy; the view pauses while you do.
 - **Search** (`/`) — searches everything currently buffered. Double-click a
   result to pause and jump to that point in the main stream.
 - **Monitor** (stream mode) — lines matching your monitor patterns are copied
@@ -135,7 +136,7 @@ a bright `⏸ PAUSED` bar so it's hard to miss, and shows how many lines have
 buffered up behind it. Press `Space`, or scroll back to the bottom, to resume
 — buffered lines get delivered in order, nothing is dropped (up to a 500-line
 cap on the resume flush; the full session buffer itself holds up to 20,000
-lines regardless).
+lines regardless; a dump keeps everything it fetched).
 
 Opening the filter/highlight/monitor editor (`F`/`H`/`M`) also pauses the
 main view while it's open, and automatically resumes when you close it
@@ -217,6 +218,10 @@ contain a literal comma: `"GET /api, POST /api"`.
 
 Each category (filters/highlights/monitors) has its own case-sensitivity
 toggle ("Ignore case" in the wizard).
+
+Filters set before launch discard matching lines as they arrive. Filters you
+add while running (`F`) only hide lines, from every panel, search and saved
+files, so removing one brings its lines back.
 
 ## Saved patterns vs. saved configs
 
